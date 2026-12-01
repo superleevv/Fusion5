@@ -1,4 +1,6 @@
 #include "minimax_h3_transformer.hpp"
+#include "model_indexed.hpp"
+#include "indexed_gate_export.hpp"
 
 #include "../../global_state/global_state.hpp"
 #include "../models_registry.hpp"
@@ -326,6 +328,46 @@ infinicore::Tensor MiniMaxH3TransformerBlock::forward(
     const std::optional<infinicore::Tensor> &rotary_cos_sin_cache) const {
     auto modulation = adaln_proj_->forward(temb)->view(
         {temb->size(0) * H3_MODALITY_COUNT, 6 * hidden_size_});
+    finals_h3_model::IndexedModulation indexed(hidden_states, modulation, adaln_indices);
+    if (indexed.active()) {
+        // Materialize the legacy gather once only if a later operand falls outside the recipe.
+        infinicore::Tensor expanded;
+        const auto field = [&](unsigned ordinal) {
+            if (!expanded) {
+                expanded = gather_rows(modulation, adaln_indices)->unsqueeze(0);
+            }
+            return expanded->narrow({{2, ordinal * hidden_size_, hidden_size_}});
+        };
+        const auto adaln = [&](const infinicore::Tensor &norm, unsigned scale, unsigned shift) {
+            if (auto output = indexed.adaln(norm, scale, shift)) {
+                return output;
+            }
+            return apply_adaln(norm, field(scale), field(shift));
+        };
+        const auto residual = [&](const infinicore::Tensor &input,
+                                  const infinicore::Tensor &update, unsigned gate) {
+            if (auto output = indexed.residual(input, update, gate)) {
+                return output;
+            }
+            return infinicore::op::add(input, infinicore::op::mul(field(gate), update));
+        };
+
+        auto normalized = adaln(norm1_->forward(hidden_states), 1, 0);
+        auto attention_output = attn_->forward(normalized, rope, position_ids, rotary_cos_sin_cache);
+        const auto norm2_weight = norm2_->weight();
+        const auto norm2_eps = static_cast<float>(norm2_->eps());
+        auto fused = indexed.triple(hidden_states, attention_output, norm2_weight, norm2_eps);
+        if (!fused.first) {
+            fused = indexed.core_add_norm(hidden_states, attention_output, norm2_weight, norm2_eps);
+        }
+        if (fused.first) {
+            return residual(fused.first, ff_->forward(fused.second), 5);
+        }
+        auto output = residual(hidden_states, attention_output, 2);
+        normalized = adaln(norm2_->forward(output), 4, 3);
+        return residual(output, ff_->forward(normalized), 5);
+    }
+
     auto token_modulation = gather_rows(modulation, adaln_indices)->unsqueeze(0);
     auto shift_msa = token_modulation->narrow({{2, 0, hidden_size_}});
     auto scale_msa = token_modulation->narrow({{2, hidden_size_, hidden_size_}});
