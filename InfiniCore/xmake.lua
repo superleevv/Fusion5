@@ -721,6 +721,17 @@ target("infinicore_c_api")
 target_end()
 
 target("infinicore_cpp_api")
+
+    -- Fusion5 R31 Scale-Softmax
+    if has_config("hygon-dcu") and has_config("aten") then
+        local hip_include = os.getenv("FINALS_HIP_INCLUDE")
+        assert(hip_include and
+               os.isfile(path.join(hip_include, "hip/hip_runtime_api.h")),
+               "Set FINALS_HIP_INCLUDE to the DTK HIP include directory")
+        add_includedirs(hip_include)
+        add_syslinks("dl")
+    end
+
     set_kind("shared")
     add_deps("infiniop", "infinirt", "infiniccl")
     set_languages("cxx17")
