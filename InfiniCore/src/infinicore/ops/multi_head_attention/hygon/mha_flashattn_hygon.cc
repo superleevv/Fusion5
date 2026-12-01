@@ -3,7 +3,12 @@
 
 #include "infinicore/adaptor/aten_adaptor.hpp"
 
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
+#include "r31_adapter.hpp"
 #include <optional>
 #include <stdexcept>
 
@@ -76,13 +81,29 @@ void run(void *planned_meta) {
         v_attn = v.unsqueeze(3).repeat({1, 1, 1, repeat, 1}).reshape(q.sizes());
     }
 
-    auto attn_weight = at::matmul(q.permute({0, 2, 1, 3}), k_attn.permute({0, 2, 3, 1})) * scale;
+    auto raw = at::matmul(q.permute({0, 2, 1, 3}), k_attn.permute({0, 2, 3, 1}));
+    at::Tensor attn;
+    const char *mode = std::getenv("FINALS_H3_ATTENTION_ALPHA");
+    if (mode && std::strcmp(mode, "scale_softmax") == 0 && !is_causal && !p->alibi_slopes &&
+        q.sizes() == k.sizes() && q.sizes() == v.sizes() && q.dim() == 4 &&
+        q.size(0) == 1 && q.size(1) == 8850 && q.size(2) == 7 && q.size(3) == 128 &&
+        raw.is_contiguous() && raw.scalar_type() == at::kBFloat16 && v.scalar_type() == at::kBFloat16) {
+        auto output = at::empty_like(raw);
+        if (finals_r31::try_scale_softmax(raw, output, scale, infinicore::adaptor::get_hip_stream().stream())) {
+            attn = output;
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) std::fprintf(stderr, "H3_ATTENTION_DISPATCH kind=scale_softmax N=8850 H=7 D=128\n");
+        }
+    }
+    if (!attn.defined()) {
+        auto attn_weight = raw * scale;
     if (is_causal) {
         auto mask = at::tril(at::ones_like(attn_weight), -1).flip({-2, -1});
         auto neg_inf = at::full_like(attn_weight, -std::numeric_limits<float>::infinity());
         attn_weight = at::where(mask == 1, neg_inf, attn_weight);
     }
-    auto attn = at::softmax(attn_weight, -1);
+        attn = at::softmax(attn_weight, -1);
+    }
     auto result = at::matmul(attn, v_attn.permute({0, 2, 1, 3})).permute({0, 2, 1, 3});
     out_work.copy_(result);
     if (out_need_copy_back) {
