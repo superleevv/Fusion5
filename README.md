@@ -204,21 +204,21 @@ sha256sum "$INFINI_ROOT/lib/libinfiniop.so" \
 sha256sum -c "$FUSION5_WORK/build-sha256.txt"
 ```
 
-## 6. FL2VA 推理与官方 SSIM 对比（10/50-step）
+## 6. FL2VA 推理与官方 SSIM 对比（50-step）
 
 | 参数 | 值 |
 |---|---|
 | Prompt | A dog falls asleep |
 | First frame | `Golde33443.jpg` |
-| Resolution | 576 × 384 |
+| Resolution (Width × Height) | 768 × 928 |
 | Frames | 124 |
 | Seed | 42 |
 | GPUs | 0,1,2,3,4,5,6,7 |
-| Steps | 10、50 |
+| Steps | 50 |
 | Legacy | PyTorch MATH attention |
 | Fusion5 | InfiniLM Native TP8 + 优化算子 + VAE 并行解码 + Flash Attention |
 
-以下循环逐一执行 10-step 与 50-step 的 Legacy、Fusion5 和官方评分；如仅需 10-step，将 `for STEPS in 10 50` 改为 `for STEPS in 10`。完整优化推理必须使用 `fusion5/profile_flash2.py`，它加载 VAE 优化并调用官方 FL2VA CLI；直接运行原始 CLI 会遗漏 VAE 优化。
+以下命令按照决赛最新标准执行 50-step 的 Legacy、Fusion5 和官方评分。两种实现必须采用相同的 768×928 分辨率、124 帧及 seed 42。完整优化推理必须使用 `fusion5/profile_flash2.py`，它加载 VAE 优化并调用官方 FL2VA CLI；直接运行原始 CLI 会遗漏 VAE 优化。
 
 ```bash
 export HF_HUB_OFFLINE=1
@@ -241,7 +241,7 @@ export TRITON_CACHE_DIR="$RUN_ROOT/triton-cache"
 mkdir -p "$TRITON_CACHE_DIR"
 cd "$LM"
 
-for STEPS in 10 50; do
+for STEPS in 50; do
     ARGS=(
         fl2va
         "--model-path=$H3_MODEL/diffusers"
@@ -250,7 +250,7 @@ for STEPS in 10 50; do
         --gpus=0,1,2,3,4,5,6,7
         --num-frames=124
         "--steps=$STEPS"
-        --seed=42 --height=384 --width=576
+        --seed=42 --height=928 --width=768
     )
 
     # Legacy PyTorch：关闭 Fusion5 分派，强制 MATH attention
@@ -311,7 +311,7 @@ done
 
 ```bash
 # 检查日志中的分派、对象加载和 VAE 解码信息
-for STEPS in 10 50; do
+for STEPS in 50; do
     grep -E 'INDEXED_HIP_MODULE|INDEXED_DISPATCH|MRoPE V3 HIP module loaded|R31_HIP_MODULE|H3_ATTENTION_DISPATCH|R48_|R49_|R53_|FLASH attention' \
         "$RUN_ROOT/native${STEPS}.log" || true
     cat "$RUN_ROOT/compare${STEPS}.log"
@@ -324,7 +324,16 @@ cp -a "$RUN_ROOT"/. "$RESULT_DIR"/
 echo "RESULT_DIR=$RESULT_DIR"
 ```
 
-检查官方比较器输出的 Size、Length 和 Average SSIM，并按实际比赛要求判定是否达标。日志中的设备对象加载并不单独证明所有调用均命中优化路径。10-step 用于初步正确性检查；50-step 用于进一步完整推理评估。
+检查官方比较器输出的 Size、Length 和 Average SSIM，并按实际比赛要求判定是否达标。日志中的设备对象加载并不单独证明所有调用均命中优化路径。正式测评仅采用 768×928、50 steps、124 帧、seed 42，以实际生成视频及官方比较器结果为准。
+
+
+> **最新测评配置注意事项**：当前 Indexed AdaLN、Indexed Gated
+> Residual、R31 Scale-Softmax 的嵌入式设备对象，以及 MRoPE
+> V3 W1 的 AOT 配置，来源于原 N=8850 的优化场景。
+> 新分辨率下实际 token 数量可能发生变化，需依据运行时张量形状
+> 和分派日志确认优化命中情况。当前 Native MHA 和 Legacy MATH
+> Attention 在更大分辨率下存在显存不足风险。
+> 768×928、50-step 的完整推理性能及 SSIM 尚待设备实测。
 
 ## 8. 交付及验证状态
 
