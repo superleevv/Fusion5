@@ -107,13 +107,28 @@ def materialize(projects,record,code):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--projects',type=Path,required=True);p.add_argument('--object',type=Path,required=True)
+    p.add_argument(
+        '--release-source',
+        action='store_true',
+        help='integrate into a clean GitHub release checkout'
+    )
     a=p.parse_args()
-    if not (a.projects/'.finals-private-source').is_file():p.error('use the private clone created by sprint.py')
-    if (a.projects/'.git').exists():
+    if a.release_source:
+        root = subprocess.check_output(
+            ['git', '-C', str(a.projects),
+             'rev-parse', '--show-toplevel'],
+            text=True
+        ).strip()
+        if Path(root).resolve() != a.projects.resolve():
+            p.error('projects must be the Git repository root')
+    elif not (a.projects/'.finals-private-source').is_file():
+        p.error('use the private clone created by sprint.py')
+    revision = 'HEAD' if a.release_source else BASE
+    if a.release_source or (a.projects/'.git').exists():
         for name in (REL+'/operator.cc','InfiniCore/xmake.lua'):
-            expected=subprocess.check_output(['git','-C',str(a.projects),'show',BASE+':'+name])
+            expected=subprocess.check_output(['git','-C',str(a.projects),'show',revision+':'+name])
             if (a.projects/name).read_bytes().replace(b'\r\n',b'\n')!=expected.replace(b'\r\n',b'\n'):
-                p.error('pinned baseline source drift: '+name)
+                p.error('selected Git revision source drift: '+name)
     materialize(a.projects,*read_object(a.object))
 
 
