@@ -56,6 +56,26 @@ export LD_LIBRARY_PATH="$INFINI_ROOT/lib:$TORCH_LIB${LD_LIBRARY_PATH:+:$LD_LIBRA
 
 export PYTHONPATH="$FUSION5_ROOT/fusion5:$LM/python:$CORE/python:$NT_SOURCE/src${PYTHONPATH:+:$PYTHONPATH}"
 
+
+FA_SO_PATH="$(
+    python - <<'PYFLASH'
+import importlib.util
+from pathlib import Path
+
+spec = importlib.util.find_spec("flash_attn_2_cuda")
+
+assert spec and spec.origin
+assert Path(spec.origin).is_file()
+
+print(Path(spec.origin).resolve())
+PYFLASH
+)" || return 1
+
+export FA_SO_PATH
+test -s "$FA_SO_PATH" || return 1
+
+echo "FA_SO_PATH=$FA_SO_PATH"
+
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 export PYTHONDONTWRITEBYTECODE=1

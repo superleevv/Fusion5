@@ -215,7 +215,7 @@ sha256sum -c "$FUSION5_WORK/build-sha256.txt"
 | Seed | 42 |
 | GPUs | 0,1,2,3,4,5,6,7 |
 | Steps | 50 |
-| Legacy | PyTorch MATH attention |
+| Legacy | PyTorch 厂商 Flash 路径 |
 | Fusion5 | InfiniLM Native TP8 + 优化算子 + VAE 并行解码 + Flash Attention |
 
 以下命令按照决赛最新标准执行 50-step 的 Legacy、Fusion5 和官方评分。两种实现必须采用相同的 768×928 分辨率、124 帧及 seed 42。完整优化推理必须使用 `fusion5/profile_flash2.py`，它加载 VAE 优化并调用官方 FL2VA CLI；直接运行原始 CLI 会遗漏 VAE 优化。
@@ -253,7 +253,7 @@ for STEPS in 50; do
         --seed=42 --height=928 --width=768
     )
 
-    # Legacy PyTorch：关闭 Fusion5 分派，强制 MATH attention
+    # Legacy PyTorch：关闭 Fusion5 分派，使用厂商 Flash 插件
     unset FINALS_INDEXED_LM FINALS_INDEXED_SHA
     export FINALS_INDEXED_ENABLE=0
     export FINALS_INDEXED_TRIPLE_ENABLE=0
@@ -263,19 +263,11 @@ for STEPS in 50; do
     export INFINIOP_MROPE_V3_ENABLE=0
     export INFINIOP_MROPE_V3_DISABLE=1
 
-    python -u - "$OFFICIAL_CLI" "${ARGS[@]}" \
+    python -u "$OFFICIAL_CLI" "${ARGS[@]}" \
         --legacy --legacy-text-gpus=0,1,2,3 \
         --legacy-transformer-gpus=4,5,6,7 \
         "--output=$RUN_ROOT/legacy${STEPS}.mp4" \
-        <<'PY' 2>&1 | tee "$RUN_ROOT/legacy${STEPS}.log"
-import sys, runpy
-from pathlib import Path
-from torch.nn.attention import SDPBackend, sdpa_kernel
-sys.argv = sys.argv[1:]
-sys.path.insert(0, str(Path(sys.argv[0]).resolve().parent))
-with sdpa_kernel(SDPBackend.MATH):
-    runpy.run_path(sys.argv[0], run_name='__main__')
-PY
+        2>&1 | tee "$RUN_ROOT/legacy${STEPS}.log"
     test -s "$RUN_ROOT/legacy${STEPS}.mp4"
 
     # Fusion5：启用正式优化分支并加载新编译的扩展
@@ -331,8 +323,8 @@ echo "RESULT_DIR=$RESULT_DIR"
 > Residual、R31 Scale-Softmax 的嵌入式设备对象，以及 MRoPE
 > V3 W1 的 AOT 配置，来源于原 N=8850 的优化场景。
 > 新分辨率下实际 token 数量可能发生变化，需依据运行时张量形状
-> 和分派日志确认优化命中情况。当前 Native MHA 和 Legacy MATH
-> Attention 在更大分辨率下存在显存不足风险。
+> 和分派日志确认优化命中情况。Native MHA 在更大分辨率下仍存在显存不足风险。
+> Legacy 使用厂商 Flash 插件，不再强制 MATH。
 > 768×928、50-step 的完整推理性能及 SSIM 尚待设备实测。
 
 ## 8. 交付及验证状态

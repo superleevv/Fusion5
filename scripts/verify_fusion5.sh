@@ -5,6 +5,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 
 source "$ROOT/scripts/activate_fusion5.sh"
 
+test -s "$FA_SO_PATH"
+
 : "${H3_MODEL:?Set MiniMax-H3 model root}"
 
 export FUSION5_MODEL_DIR="$H3_MODEL/diffusers"
@@ -71,26 +73,12 @@ for STEPS in "$@"; do
         FINALS_H3_ATTENTION_ALPHA=0 \
         INFINIOP_MROPE_V3_ENABLE=0 \
         INFINIOP_MROPE_V3_DISABLE=1 \
-        python -u - "$OFFICIAL_CLI" "${ARGS[@]}" \
+        python -u "$OFFICIAL_CLI" "${ARGS[@]}" \
         --legacy \
         --legacy-text-gpus=0,1,2,3 \
         --legacy-transformer-gpus=4,5,6,7 \
         "--output=$RUN_ROOT/legacy${STEPS}.mp4" \
-        <<'PY' 2>&1 | tee "$RUN_ROOT/legacy${STEPS}.log"
-import sys
-import runpy
-from pathlib import Path
-from torch.nn.attention import SDPBackend, sdpa_kernel
-
-sys.argv = sys.argv[1:]
-
-sys.path.insert(
-    0, str(Path(sys.argv[0]).resolve().parent)
-)
-
-with sdpa_kernel(SDPBackend.MATH):
-    runpy.run_path(sys.argv[0], run_name="__main__")
-PY
+        2>&1 | tee "$RUN_ROOT/legacy${STEPS}.log"
 
     test -s "$RUN_ROOT/legacy${STEPS}.mp4"
 
