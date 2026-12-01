@@ -1,3 +1,7 @@
+#define FINALS_INDEXED_HIP 1
+#ifndef __HIP_PLATFORM_AMD__
+#define __HIP_PLATFORM_AMD__ 1
+#endif
 #pragma once
 
 #include <array>

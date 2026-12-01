@@ -23,6 +23,17 @@ add_includedirs("third_party/json/single_include/")
 
 target("_infinilm")
     add_packages("pybind11")
+
+    -- Fusion5 Indexed AdaLN / Gated Residual
+    if is_plat("linux") then
+        local hip_include = os.getenv("FINALS_HIP_INCLUDE")
+        assert(hip_include and
+               os.isfile(path.join(hip_include, "hip/hip_runtime_api.h")),
+               "Set FINALS_HIP_INCLUDE to the DTK HIP include directory")
+        add_includedirs(hip_include)
+        add_syslinks("dl")
+    end
+
     set_default(false)
     add_rules("python.module", {soabi = true})
     set_languages("cxx17")
