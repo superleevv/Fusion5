@@ -1,3 +1,343 @@
+# Fusion5：MiniMax-H3 海光 DCU 决赛优化与复现指南
+
+本仓库面向 InfiniFabric 单节点 8 卡海光 BW（gfx936），提供 MiniMax-H3 FL2VA 推理优化源码及逐步复现命令。以下命令在同一个 **Linux Bash 会话**中执行，使用测评人员指定的 Git Commit，不依赖队员个人工作目录或预先编译的私有动态库。
+
+> 本文第 1–8 节为决赛复现指南。文末的初赛说明仅供历史参考，不应混用其中的依赖版本、仓库地址及运行入口。
+
+## 1. 优化内容与源码组织
+
+| 模块 | 决赛优化 | 源码位置 |
+|---|---|---|
+| DiT AdaLN | NineToothed Indexed AdaLN W2 | `InfiniLM/csrc/models/minimax_h3/` |
+| DiT Residual | Indexed Gated Residual W2 | `InfiniLM/csrc/models/minimax_h3/` |
+| MRoPE | NineToothed MRoPE V3 W1 | `finals/compile_nt.py`、`finals/integrate_mrope.py` |
+| DiT Attention | R31 Fused Scale-Softmax W8 | `InfiniCore/src/infinicore/ops/multi_head_attention/hygon/` |
+| Video VAE | 多设备时间维并行解码、Spatial Batching B=3 | `fusion5/yz_vae.py` |
+| VAE Attention | 海光适配版 Flash Attention | `fusion5/profile_flash2.py` |
+
+Indexed AdaLN、Gated Residual 和 R31 的设备对象已嵌入源码 Header，默认构建直接使用它们。MRoPE V3 W1 在编译 InfiniCore 前现场 AOT 生成并接入 Dispatcher。NineToothed 源码已纳入 `third_party/ninetoothed/`，固定版本为 `a63477cdbfbf6dec532a29f75109efac8bc42458`。
+
+## 2. 获取源码与配置环境
+
+环境要求：Linux x86_64、8 张 gfx936 DCU、DTK 26.04、Python 3.11、海光适配版 PyTorch 2.9.0（C++11 ABI）、xmake、兼容的 C++ 编译器、Boost 1.92.0、Python 开发头文件及平台构建依赖。模型、厂商 Wheel 和工具链由测评环境提供，不随仓库分发。离线 xmake 包仓库需按平台配置。
+
+```bash
+set -eo pipefail
+export WS="$(pwd -P)"
+
+git clone https://github.com/superleevv/Fusion5.git "$WS/Projects"
+cd "$WS/Projects"
+# 在此检出测评指定的完整 Commit ID：git checkout --detach <COMMIT_ID>
+git rev-parse HEAD
+
+source /opt/dtk/env.sh
+export PROJECT="$WS/Projects"
+export CORE="$PROJECT/InfiniCore"
+export LM="$PROJECT/InfiniLM"
+export H3_MODEL="/public/home/aclsylqidf/shared/MiniMax-H3"
+export FIRST_FRAME="$PROJECT/Golde33443.jpg"
+export DTK_ROOT=/opt/dtk
+export CUDA_HOME=/opt/dtk/cuda/cuda
+export HYGON_ARCH=gfx936
+export XMAKE_ROOT=y
+export INFINILM_CXX11_ABI=1
+export FINALS_HIP_INCLUDE=/opt/dtk-26.04/hip/include
+export PATH="$CUDA_HOME/bin:$PATH"
+
+# 根据平台实际资源路径修改以下两个值
+export WHEELHOUSE=/path/to/wheelhouse
+export BOOST_ROOT=/path/to/boost_1_92_0
+
+# 使用全新构建目录和独立安装前缀
+export FUSION5_WORK="$WS/fusion5-build"
+export INFINI_ROOT="$FUSION5_WORK/install"
+export TMPDIR="$FUSION5_WORK/tmp"
+export TMP="$TMPDIR"
+export TEMP="$TMPDIR"
+export LC_ALL=C
+export OMP_NUM_THREADS=2
+export MKL_NUM_THREADS=2
+export BUILD_JOBS=4
+
+mkdir -p "$INFINI_ROOT" "$TMPDIR" "$FUSION5_WORK/logs"
+test -d "$H3_MODEL/diffusers"
+test -f "$FIRST_FRAME"
+test -d "$WHEELHOUSE"
+test -f "$BOOST_ROOT/boost/version.hpp"
+test -f "$FINALS_HIP_INCLUDE/hip/hip_runtime_api.h"
+```
+
+## 3. 安装依赖并验证 DCU 环境
+
+依赖版本以 [`requirements-dcu.txt`](requirements-dcu.txt) 为准，其中包含厂商版 torchvision、Triton、Flash Attention，以及 diffusers、transformers、accelerate、NumPy、SymPy、SciPy、scikit-image、AV、imageio、safetensors 和 pybind11。不得覆盖平台原装的海光 PyTorch。
+
+```bash
+export PLATFORM_TORCH="$(python3 -c 'import torch; print(torch.__file__)')"
+TORCH_VERSION="$(python3 -c 'import importlib.metadata as m; print(m.version("torch"))')"
+python3 -m venv --system-site-packages "$FUSION5_WORK/venv"
+source "$FUSION5_WORK/venv/bin/activate"
+printf 'torch==%s\n' "$TORCH_VERSION" > "$FUSION5_WORK/torch-constraint.txt"
+
+python -m pip install --no-index --find-links "$WHEELHOUSE" \
+    --constraint "$FUSION5_WORK/torch-constraint.txt" \
+    --requirement "$PROJECT/requirements-dcu.txt"
+
+python - <<'PY'
+import os, sys, torch, triton, importlib.util
+from pathlib import Path
+assert sys.version_info[:2] == (3, 11)
+assert torch.__version__.split('+')[0] == '2.9.0'
+assert torch.version.hip and torch.compiled_with_cxx11_abi()
+assert Path(torch.__file__).resolve() == Path(os.environ['PLATFORM_TORCH']).resolve()
+assert torch.cuda.device_count() == 8
+assert triton.__version__.split('+')[0] == '3.5.1'
+for i in range(8):
+    p = torch.cuda.get_device_properties(i)
+    assert p.gcnArchName.split(':')[0] == 'gfx936'
+    print(i, p.name, p.gcnArchName)
+fa = importlib.util.find_spec('flash_attn_2_cuda')
+assert fa and fa.origin and Path(fa.origin).is_file()
+print('Torch:', torch.__version__, 'HIP:', torch.version.hip)
+print('Triton:', triton.__version__, 'Flash Attention:', fa.origin)
+print('FUSION5_DCU_ENV_PASS')
+PY
+```
+
+## 4. MRoPE V3 W1 AOT 生成及源码接入
+
+此步骤需要全新 Git checkout，且尚未生成 `finals_v3/`。固定计算形状为 N=8850、局部 H=7、head tile=8、tokens=1、warps=1、BF16、RoPE cache stride=96。
+
+```bash
+export FINALS_DIR="$PROJECT/finals"
+export NT_SOURCE="$PROJECT/third_party/ninetoothed"
+export CODEGEN="$FUSION5_WORK/codegen"
+export PYTHONPATH="$FINALS_DIR:$NT_SOURCE/src${PYTHONPATH:+:$PYTHONPATH}"
+mkdir -p "$CODEGEN"
+cd "$PROJECT"
+
+python -B - <<'PY'
+import os
+from pathlib import Path
+from late.deep.source_lock import verify
+commit = verify(Path(os.environ['NT_SOURCE']))
+assert commit == 'a63477cdbfbf6dec532a29f75109efac8bc42458'
+print('NINETOOTHED_SOURCE_PASS:', commit)
+PY
+
+python "$FINALS_DIR/compile_nt.py" \
+    --nt-source "$NT_SOURCE" --verify-offline-source \
+    --kind mrope --arch gfx936 --n 8850 --heads 7 \
+    --tokens 1 --head-tile 8 --warps 1 --dtype bfloat16 \
+    --cache-stride 96 --out "$CODEGEN/mrope"
+
+sha256sum "$CODEGEN/mrope/device.hsaco"
+cat "$CODEGEN/mrope/result.json"
+
+python "$FINALS_DIR/integrate_mrope.py" \
+    --projects "$PROJECT" --object "$CODEGEN/mrope" --release-source
+
+python -B "$PROJECT/scripts/audit_embedded_kernels.py"
+```
+
+`integrate_mrope.py` 校验设备对象 ABI，生成 Host Adapter、嵌入式对象及必要的构建配置。该步骤会修改本次测评 checkout 内的源码，不需要将生成产物回传 GitHub。
+
+## 5. 编译 InfiniCore 与 InfiniLM
+
+```bash
+export TORCH_LIB="$(python -c 'import pathlib,torch; print(pathlib.Path(torch.__file__).parent / "lib")')"
+export PYTHON_INCLUDE="$(python -c 'import sysconfig; print(sysconfig.get_path("include"))')"
+export PYBIND_INCLUDE="$(python -c 'import pybind11; print(pybind11.get_include())')"
+export CPATH="$BOOST_ROOT:$PYTHON_INCLUDE:$PYBIND_INCLUDE${CPATH:+:$CPATH}"
+export CPLUS_INCLUDE_PATH="$FINALS_HIP_INCLUDE${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
+export LD_LIBRARY_PATH="$INFINI_ROOT/lib:$TORCH_LIB:$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export PIP_NO_INDEX=1
+export PIP_FIND_LINKS="$WHEELHOUSE"
+
+# InfiniCore：MRoPE V3、R31 及原有 InfiniRT/InfiniOP/InfiniCCL
+export XMAKE_CONFIGDIR="$FUSION5_WORK/xmake-core"
+mkdir -p "$XMAKE_CONFIGDIR"
+cd "$CORE"
+xmake global --network=private
+xmake f -y -m release --hygon-dcu=y --hygon-arch=gfx936 \
+    --cuda="$CUDA_HOME" --ccl=y --aten=y --omp=y --ccache=n
+
+xmake build -j "$BUILD_JOBS" infinicore_cpp_api
+xmake install -y infinirt
+xmake install -y infiniop
+xmake install -y infiniccl
+xmake install -y infinicore_cpp_api
+xmake build -j "$BUILD_JOBS" _infinicore
+xmake install -y _infinicore
+python -m pip install -e "$CORE" --no-deps --no-build-isolation
+
+# InfiniLM：Indexed AdaLN 和 Indexed Gated Residual
+export XMAKE_CONFIGDIR="$FUSION5_WORK/xmake-lm"
+mkdir -p "$XMAKE_CONFIGDIR"
+cd "$LM"
+xmake f -y -m release --ccache=n --cxx11-abi=1
+xmake build -j "$BUILD_JOBS" _infinilm
+xmake install -y _infinilm
+python -m pip install -e "$LM" --no-deps --no-build-isolation
+
+# 编译产物与运行时环境
+export PYTHONPATH="$PROJECT/fusion5:$LM/python:$CORE/python:$NT_SOURCE/src${PYTHONPATH:+:$PYTHONPATH}"
+for LIB in libinfinirt.so libinfiniop.so libinfiniccl.so libinfinicore_cpp_api.so; do
+    test -s "$INFINI_ROOT/lib/$LIB"
+done
+FUSION5_LM_SO="$(python - <<'PY'
+import os
+from pathlib import Path
+p = Path(os.environ['LM']) / 'python/infinilm/lib'
+matches = sorted(p.rglob('_infinilm.cpython-311-*.so'))
+assert len(matches) == 1, matches
+print(matches[0].resolve())
+PY
+)"
+export FUSION5_LM_SO
+test -s "$FUSION5_LM_SO"
+ldd "$FUSION5_LM_SO" | tee "$FUSION5_WORK/logs/lm-ldd.log"
+if grep -q 'not found' "$FUSION5_WORK/logs/lm-ldd.log"; then exit 1; fi
+python -c 'import infinicore,infinilm; print(infinicore.__file__); print(infinilm.__file__)'
+sha256sum "$INFINI_ROOT/lib/libinfiniop.so" \
+    "$INFINI_ROOT/lib/libinfinicore_cpp_api.so" "$FUSION5_LM_SO" \
+    > "$FUSION5_WORK/build-sha256.txt"
+sha256sum -c "$FUSION5_WORK/build-sha256.txt"
+```
+
+## 6. FL2VA 推理与官方 SSIM 对比（10/50-step）
+
+| 参数 | 值 |
+|---|---|
+| Prompt | A dog falls asleep |
+| First frame | `Golde33443.jpg` |
+| Resolution | 576 × 384 |
+| Frames | 124 |
+| Seed | 42 |
+| GPUs | 0,1,2,3,4,5,6,7 |
+| Steps | 10、50 |
+| Legacy | PyTorch MATH attention |
+| Fusion5 | InfiniLM Native TP8 + 优化算子 + VAE 并行解码 + Flash Attention |
+
+以下循环逐一执行 10-step 与 50-step 的 Legacy、Fusion5 和官方评分；如仅需 10-step，将 `for STEPS in 10 50` 改为 `for STEPS in 10`。完整优化推理必须使用 `fusion5/profile_flash2.py`，它加载 VAE 优化并调用官方 FL2VA CLI；直接运行原始 CLI 会遗漏 VAE 优化。
+
+```bash
+export HF_HUB_OFFLINE=1
+export TRANSFORMERS_OFFLINE=1
+export PYTHONUNBUFFERED=1
+FA_SO_PATH="$(python - <<'PY'
+import importlib.util
+from pathlib import Path
+spec = importlib.util.find_spec('flash_attn_2_cuda')
+assert spec and spec.origin and Path(spec.origin).is_file()
+print(Path(spec.origin).resolve())
+PY
+)"
+export FA_SO_PATH
+test -s "$FA_SO_PATH"
+export OFFICIAL_CLI="$LM/examples/minimax_h3.py"
+export COMPARATOR="$LM/examples/minimax_h3_compare.py"
+export RUN_ROOT="$(mktemp -d /dev/shm/fusion5-final.XXXXXXXX)"
+export TRITON_CACHE_DIR="$RUN_ROOT/triton-cache"
+mkdir -p "$TRITON_CACHE_DIR"
+cd "$LM"
+
+for STEPS in 10 50; do
+    ARGS=(
+        fl2va
+        "--model-path=$H3_MODEL/diffusers"
+        "--text=A dog falls asleep"
+        "--first-frame=$FIRST_FRAME"
+        --gpus=0,1,2,3,4,5,6,7
+        --num-frames=124
+        "--steps=$STEPS"
+        --seed=42 --height=384 --width=576
+    )
+
+    # Legacy PyTorch：关闭 Fusion5 分派，强制 MATH attention
+    unset FINALS_INDEXED_LM FINALS_INDEXED_SHA
+    export FINALS_INDEXED_ENABLE=0
+    export FINALS_INDEXED_TRIPLE_ENABLE=0
+    export FINALS_INDEXED_CORE_FUSE_ENABLE=0
+    export FINALS_H3_GROUP_GATHER=0
+    export FINALS_H3_ATTENTION_ALPHA=0
+    export INFINIOP_MROPE_V3_ENABLE=0
+    export INFINIOP_MROPE_V3_DISABLE=1
+
+    python -u - "$OFFICIAL_CLI" "${ARGS[@]}" \
+        --legacy --legacy-text-gpus=0,1,2,3 \
+        --legacy-transformer-gpus=4,5,6,7 \
+        "--output=$RUN_ROOT/legacy${STEPS}.mp4" \
+        <<'PY' 2>&1 | tee "$RUN_ROOT/legacy${STEPS}.log"
+import sys, runpy
+from pathlib import Path
+from torch.nn.attention import SDPBackend, sdpa_kernel
+sys.argv = sys.argv[1:]
+sys.path.insert(0, str(Path(sys.argv[0]).resolve().parent))
+with sdpa_kernel(SDPBackend.MATH):
+    runpy.run_path(sys.argv[0], run_name='__main__')
+PY
+    test -s "$RUN_ROOT/legacy${STEPS}.mp4"
+
+    # Fusion5：启用正式优化分支并加载新编译的扩展
+    export FINALS_INDEXED_LM="$FUSION5_LM_SO"
+    export FINALS_INDEXED_SHA="$(sha256sum "$FINALS_INDEXED_LM" | cut -d' ' -f1)"
+    export FINALS_INDEXED_ENABLE=1
+    export FINALS_INDEXED_TRIPLE_ENABLE=0
+    export FINALS_INDEXED_CORE_FUSE_ENABLE=0
+    export FINALS_H3_GROUP_GATHER=0
+    export FINALS_H3_ATTENTION_ALPHA=scale_softmax
+    export INFINIOP_MROPE_V3_ENABLE=1
+    unset INFINIOP_MROPE_V3_DISABLE
+
+    python -u "$PROJECT/fusion5/profile_flash2.py" \
+        --official-cli "$OFFICIAL_CLI" \
+        --out "$RUN_ROOT/native${STEPS}" \
+        --run-device -- "${ARGS[@]}" \
+        2>&1 | tee "$RUN_ROOT/native${STEPS}.log"
+    test -s "$RUN_ROOT/native${STEPS}/native.mp4"
+
+    # 官方 FL2VA 视频相似度评分
+    python "$COMPARATOR" \
+        --model-path="$H3_MODEL/diffusers" --tasks=fl2va \
+        --first-frame="$FIRST_FRAME" \
+        --reference-fl2va-video="$RUN_ROOT/legacy${STEPS}.mp4" \
+        --infinilm-fl2va-video="$RUN_ROOT/native${STEPS}/native.mp4" \
+        2>&1 | tee "$RUN_ROOT/compare${STEPS}.log"
+
+done
+```
+
+## 7. 检查优化分派并保存结果
+
+```bash
+# 检查日志中的分派、对象加载和 VAE 解码信息
+for STEPS in 10 50; do
+    grep -E 'INDEXED_HIP_MODULE|INDEXED_DISPATCH|MRoPE V3 HIP module loaded|R31_HIP_MODULE|H3_ATTENTION_DISPATCH|R48_|R49_|R53_|FLASH attention' \
+        "$RUN_ROOT/native${STEPS}.log" || true
+    cat "$RUN_ROOT/compare${STEPS}.log"
+done
+
+# /dev/shm 为临时空间：将视频、日志及运行收据复制至持久化目录
+export RESULT_DIR="$FUSION5_WORK/results"
+mkdir -p "$RESULT_DIR"
+cp -a "$RUN_ROOT"/. "$RESULT_DIR"/
+echo "RESULT_DIR=$RESULT_DIR"
+```
+
+检查官方比较器输出的 Size、Length 和 Average SSIM，并按实际比赛要求判定是否达标。日志中的设备对象加载并不单独证明所有调用均命中优化路径。10-step 用于初步正确性检查；50-step 用于进一步完整推理评估。
+
+## 8. 交付及验证状态
+
+- 原决赛工程与 Git 基线的 7402 个基线文件内容一致。
+- NineToothed 固定版本的 61 个文件通过源码锁核验。
+- Indexed AdaLN W2、Indexed Gated Residual W2、R31 Scale-Softmax W8 三个嵌入式对象的完整 SHA256 与团队历史推理中加载的对象一致。
+- 最终源码已完成 Mac 端静态集成验收；完整 DCU 编译、MRoPE V3 W1 的现场生成、厂商依赖与 NumPy 1.26.4 的兼容性、50-step 评分仍需在目标平台验证。
+- 仓库 `scripts/` 中保留辅助工具；正式复现采用以上展开的命令，不要求执行一键复现 Shell 脚本。
+
+---
+
+## 附录：初赛原工程说明（仅供历史参考）
+
 # InfiniCore / InfiniLM：MiniMax-H3 海光 DCU 测评指南
 
 本仓库用于在 **InfiniFabric 单节点 8 卡海光 BW（gfx936）容器**中构建 InfiniCore、InfiniLM，并运行 **MiniMax-H3 FL2VA（首帧图像 + 文本生成视频/音频）** 测评。
